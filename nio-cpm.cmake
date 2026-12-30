@@ -228,6 +228,61 @@ function(_nio_require_boost)
     nio_add_boost(1.90.0 aca59f889f0f32028ad88ba6764582b63c916ce5f77b31289ad19421a96c555f)
 endfunction()
 
+# openssl-cmake does not support the GNU-like Clang of Windows: it falls back to gmake, which cannot read the
+# makefile OpenSSL generates there. Build with the tools of Visual Studio instead, the ABI is the same
+function(_nio_openssl_msvc source)
+    find_program(NIO_OPENSSL_PERL perl REQUIRED)
+    execute_process(
+        COMMAND "$ENV{ProgramFiles\(x86\)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products *
+                -find VC/Auxiliary/Build/vcvarsall.bat
+        OUTPUT_VARIABLE vcvarsall
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY
+    )
+    if(CMAKE_SYSTEM_PROCESSOR STREQUAL "ARM64")
+        set(arch arm64)
+        set(platform VC-WIN64-ARM)
+    else()
+        set(arch x64)
+        set(platform VC-WIN64A)
+    endif()
+    set(debug "")
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        set(debug --debug) # the debug runtime, as the rest of the build
+    endif()
+
+    set(dir "${CMAKE_BINARY_DIR}/openssl")
+    set(crypto "${dir}/libcrypto.lib")
+    set(ssl "${dir}/libssl.lib")
+    file(MAKE_DIRECTORY "${dir}/include")
+    file(WRITE "${dir}/build.bat" "@call \"${vcvarsall}\" ${arch} || exit /b 1
+cd /d \"${dir}\" || exit /b 1
+\"${NIO_OPENSSL_PERL}\" \"${source}/Configure\" ${platform} no-shared no-tests no-docs ${debug} || exit /b 1
+nmake /nologo /S build_libs
+")
+    add_custom_command(OUTPUT "${crypto}" "${ssl}" COMMAND "${dir}/build.bat" COMMENT "Building OpenSSL" VERBATIM)
+    add_custom_target(nio-openssl-build DEPENDS "${crypto}" "${ssl}")
+
+    add_library(OpenSSL::Crypto STATIC IMPORTED GLOBAL)
+    set_target_properties(OpenSSL::Crypto PROPERTIES
+        IMPORTED_LOCATION "${crypto}"
+        INTERFACE_INCLUDE_DIRECTORIES "${dir}/include;${source}/include"
+        INTERFACE_LINK_LIBRARIES "ws2_32;gdi32;advapi32;crypt32;user32;bcrypt"
+    )
+    add_library(OpenSSL::SSL STATIC IMPORTED GLOBAL)
+    set_target_properties(OpenSSL::SSL PROPERTIES
+        IMPORTED_LOCATION "${ssl}"
+        INTERFACE_LINK_LIBRARIES OpenSSL::Crypto
+    )
+    add_dependencies(OpenSSL::Crypto nio-openssl-build)
+    add_dependencies(OpenSSL::SSL nio-openssl-build)
+
+    # for find_package(OpenSSL)
+    set(OPENSSL_INCLUDE_DIR "${dir}/include" CACHE PATH "Built by nio" FORCE)
+    set(OPENSSL_CRYPTO_LIBRARY "${crypto}" CACHE FILEPATH "Built by nio" FORCE)
+    set(OPENSSL_SSL_LIBRARY "${ssl}" CACHE FILEPATH "Built by nio" FORCE)
+endfunction()
+
 # OpenSSL from sources through jimmy-park/openssl-cmake, which needs CMake 3.25. The sources are downloaded here:
 # with a directory in OPENSSL_SOURCE the wrapper downloads nothing by itself
 function(_nio_require_openssl)
@@ -240,6 +295,13 @@ function(_nio_require_openssl)
             DOWNLOAD_ONLY YES
         )
         set(OPENSSL_SOURCE ${openssl-sources_SOURCE_DIR})
+    endif()
+    if(WIN32 AND NOT MSVC AND NOT MINGW)
+        if(NOT TARGET OpenSSL::SSL)
+            _nio_openssl_msvc("${OPENSSL_SOURCE}")
+        endif()
+        _nio_provide_package(OpenSSL)
+        return()
     endif()
     nio_add_external(openssl-cmake
         PACKAGE OpenSSL
